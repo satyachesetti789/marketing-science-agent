@@ -8,6 +8,7 @@ what to fix, so a failed GitHub Actions run is debuggable from the log alone.
 
 import os
 import sys
+import time
 import traceback
 
 import requests
@@ -21,7 +22,13 @@ from tavily import (
     UsageLimitExceededError,
 )
 
+# Primary model. Google retires model IDs roughly yearly, so the list below is
+# used when the primary is busy (503/429) or no longer available (404).
 MODEL = "gemini-3.8-flash"
+MODEL_FALLBACKS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+
+# Retries per model for transient errors (503 high demand, 429 rate limit).
+MAX_ATTEMPTS = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -30,6 +37,14 @@ MODEL = "gemini-3.8-flash"
 def log(message=""):
     """Print immediately so output is never lost when a run fails."""
     print(message, flush=True)
+
+
+class ConfigError(RuntimeError):
+    """A secret or setting is missing/invalid."""
+
+
+class AgentError(RuntimeError):
+    """A runtime step (search, summarise, send) failed."""
 
 
 def get_secret(name):
@@ -42,14 +57,6 @@ def get_secret(name):
             "New repository secret, then re-run the workflow."
         )
     return value.strip()
-
-
-class ConfigError(RuntimeError):
-    """A secret or setting is missing/invalid."""
-
-
-class AgentError(RuntimeError):
-    """A runtime step (search, summarise, send) failed."""
 
 
 def write_step_summary(text):
@@ -94,11 +101,9 @@ def green_api_base_urls(id_instance):
     prefix = "".join(ch for ch in id_instance if ch.isdigit())[:4]
     if len(prefix) == 4:
         urls.append(f"https://{prefix}.api.greenapi.com")
-        urls.append(f"https://{prefix}.api.green-api.com")
 
     # Cluster-agnostic fallbacks.
     urls.append("https://api.greenapi.com")
-    urls.append("https://api.green-api.com")
 
     seen, unique = set(), []
     for url in urls:
@@ -246,11 +251,8 @@ def gather_research(tavily):
     return raw_data
 
 
-def summarise(gemini_key, raw_data):
-    log(f"Summarising with Gemini ({MODEL})...")
-    client = genai.Client(api_key=gemini_key)
-
-    prompt = f"""You are an expert Marketing Science Analyst. Turn the raw data below into a sharp, daily morning WhatsApp briefing.
+def build_prompt(raw_data):
+    return f"""You are an expert Marketing Science Analyst. Turn the raw data below into a sharp, daily morning WhatsApp briefing.
 
 Rules:
 - Keep it concise and easy to read on a phone in 1 minute.
@@ -276,25 +278,55 @@ Data:
 {raw_data}
 """
 
-    try:
-        response = client.models.generate_content(model=MODEL, contents=prompt)
-    except genai_errors.APIError as exc:
-        raise AgentError(
-            f"Gemini API error {getattr(exc, 'code', '')}: "
-            f"{getattr(exc, 'message', exc)}. Check GEMINI_API_KEY, that the "
-            f"'{MODEL}' model is available for it, and your quota."
-        )
-    except Exception as exc:  # noqa: BLE001 - any SDK/transport error
-        raise AgentError(
-            f"Gemini request failed ({type(exc).__name__}: {exc}). Check that "
-            "generativelanguage.googleapis.com is reachable."
-        )
+
+def call_gemini(client, prompt):
+    """Call Gemini, retrying transient errors and falling back to other models."""
+    problems = []
+
+    for model_name in [MODEL, *MODEL_FALLBACKS]:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name, contents=prompt
+                )
+                if model_name != MODEL:
+                    log(f"  Used fallback model: {model_name}")
+                return response
+            except genai_errors.APIError as exc:
+                code = getattr(exc, "code", None)
+                message = getattr(exc, "message", exc)
+                problems.append(f"{model_name} (try {attempt}): {code} {message}")
+                transient = code == 429 or (isinstance(code, int) and 500 <= code < 600)
+                if transient and attempt < MAX_ATTEMPTS:
+                    wait = 2**attempt
+                    log(f"  {model_name} busy ({code}); retrying in {wait}s...")
+                    time.sleep(wait)
+                    continue
+                log(f"  {model_name} failed ({code}); moving on.")
+                break
+            except Exception as exc:  # noqa: BLE001 - any SDK/transport error
+                problems.append(f"{model_name}: {type(exc).__name__}: {exc}")
+                log(f"  {model_name} error ({type(exc).__name__}); moving on.")
+                break
+
+    raise AgentError(
+        "Gemini failed on every model. Last errors: "
+        + " | ".join(problems[-3:])
+        + ". Check GEMINI_API_KEY and your quota. A 503 means Google was busy: "
+        "just re-run the workflow."
+    )
+
+
+def summarise(gemini_key, raw_data):
+    log(f"Summarising with Gemini ({MODEL})...")
+    client = genai.Client(api_key=gemini_key)
+    response = call_gemini(client, build_prompt(raw_data))
 
     summary = (response.text or "").strip().replace("**", "*")
     if not summary:
         raise AgentError(
             "Gemini returned an empty response (often a safety block or an "
-            "invalid API key / unavailable model). Check GEMINI_API_KEY."
+            "unavailable model). Check GEMINI_API_KEY."
         )
     return summary
 

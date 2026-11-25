@@ -2,24 +2,67 @@ name: Daily Marketing Science Agent
 
 on:
   schedule:
-    # Runs at 8:00 AM IST (2:30 AM UTC) every day
+    # 08:00 IST == 02:30 UTC. GitHub cron is always UTC.
     - cron: '30 2 * * *'
+  # Manual runs from the Actions tab. Kept on the same "on:" block so the
+  # YAML parser cannot mistake "schedule:" for a value.
   workflow_dispatch:
+
+# Never let two briefings overlap; queue one instead.
+concurrency:
+  group: daily-marketing-science
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   send-briefing:
     runs-on: ubuntu-latest
+    # A hung API call should fail the run, not sit for hours.
+    timeout-minutes: 15
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+          cache: pip
 
       - name: Install tools
-        run: pip install google-genai tavily-python requests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check required secrets are configured
+        env:
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+          GREEN_ID_INSTANCE: ${{ secrets.GREEN_ID_INSTANCE }}
+          GREEN_API_TOKEN: ${{ secrets.GREEN_API_TOKEN }}
+        run: |
+          missing=0
+          for pair in \
+            "TAVILY_API_KEY:$TAVILY_API_KEY" \
+            "GEMINI_API_KEY:$GEMINI_API_KEY" \
+            "WHATSAPP_PHONE:$WHATSAPP_PHONE" \
+            "GREEN_ID_INSTANCE:$GREEN_ID_INSTANCE" \
+            "GREEN_API_TOKEN:$GREEN_API_TOKEN"
+          do
+            name="${pair%%:*}"
+            value="${pair#*:}"
+            if [ -z "$value" ]; then
+              echo "::error::Secret $name is missing or empty. Add it in Settings -> Secrets and variables -> Actions."
+              missing=1
+            else
+              echo "$name is set (${#value} chars)."
+            fi
+          done
+          exit $missing
 
       - name: Run Marketing Science Agent
         env:
@@ -28,4 +71,7 @@ jobs:
           WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
           GREEN_ID_INSTANCE: ${{ secrets.GREEN_ID_INSTANCE }}
           GREEN_API_TOKEN: ${{ secrets.GREEN_API_TOKEN }}
+          # Optional: exact apiUrl from the Green-API console
+          # (e.g. https://7105.api.greenapi.com). Leave unset to auto-detect.
+          GREEN_API_URL: ${{ secrets.GREEN_API_URL }}
         run: python agent.py

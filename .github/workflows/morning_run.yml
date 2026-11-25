@@ -2,18 +2,15 @@ name: Daily Marketing Science Agent
 
 on:
   schedule:
-    # Choose your 8:00 AM timezone below (currently set to 8:00 AM IST / India).
-    # For 8:00 AM UK (UTC), change '30 2 * * *' to '0 8 * * *'
-    # For 8:00 AM US East (EDT), change to '0 12 * * *'
-    # For 8:00 AM UAE (GST), change to '0 4 * * *'
+    # Runs at 8:00 AM IST (2:30 AM UTC) every day
     - cron: '30 2 * * *'
   workflow_dispatch:
 
 jobs:
-  run-agent:
+  send-briefing:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -21,7 +18,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install libraries
+      - name: Install tools
         run: pip install google-genai tavily-python requests
 
       - name: Run Marketing Science Agent
@@ -29,5 +26,6 @@ jobs:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
-          WHATSAPP_API_KEY: ${{ secrets.WHATSAPP_API_KEY }}
+          GREEN_ID_INSTANCE: ${{ secrets.GREEN_ID_INSTANCE }}
+          GREEN_API_TOKEN: ${{ secrets.GREEN_API_TOKEN }}
         run: python agent.py

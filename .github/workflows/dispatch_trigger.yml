@@ -1,0 +1,112 @@
+name: Dispatch Trigger (08:00 IST, punctual)
+
+# Why this exists
+# --------------
+# GitHub's `schedule:` is best-effort and, in this repo, has been firing 8-9
+# HOURS late -- and occasionally not at all. So the punctual trigger lives
+# outside GitHub: an external scheduler (cron-job.org, Cloudflare, a cron box)
+# calls this workflow at 02:30 UTC (08:00 IST) and the run starts in seconds.
+#
+# Two entry points:
+#   * repository_dispatch, type "morning-brief" -- called by the scheduler.
+#     Requires a fine-grained PAT with "Actions: write" on this repo.
+#   * workflow_dispatch -- your manual button, with a force option.
+#
+# A shared token (the TRIGGER_TOKEN secret) is compared inside the run, because
+# the workflow file is visible to anyone who can read the repo, so the secret
+# must never appear in the file itself.
+
+on:
+  repository_dispatch:
+    types: [morning-brief]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'yes = ignore the 08:00 window and the once-per-day check'
+        type: choice
+        options: ['no', 'yes']
+        default: 'no'
+      force_message:
+        description: 'yes = send again even if a briefing already went out today'
+        type: choice
+        options: ['no', 'yes']
+        default: 'no'
+
+# Serialise with the scheduled workflow so the two can never race and send two
+# briefings. Unlike the cron job this does NOT cancel or wait behind a stale
+# run forever: a queued punctual run is what we want.
+concurrency:
+  group: daily-marketing-science
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # Needs to read run history for the once-per-day guard.
+  actions: read
+
+jobs:
+  send-briefing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      AGENT_DEADLINE_SECONDS: '900'
+      AGENT_MODE: run
+      # 02:30 UTC = 08:00 IST, all year (India has no DST).
+      TRIGGER_TARGET_MINUTE: '480'
+      TRIGGER_WINDOW_MINUTES: '45'
+      GITHUB_TOKEN: ${{ github.token }}
+      TRIGGER_TOKEN: ${{ secrets.TRIGGER_TOKEN }}
+      # Only present on repository_dispatch calls (set by the workflow file).
+      EVENT_TOKEN: ${{ github.event.client_payload.token }}
+      FORCE: ${{ inputs.force || 'no' }}
+      FORCE_MESSAGE: ${{ inputs.force_message || 'no' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Decide whether to send
+        id: decide
+        # stdlib only: runs in about a second, before anything is installed.
+        run: python scripts/verify_dispatch.py --dispatch
+
+      - name: Set up Python
+        if: steps.decide.outputs.should_run == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install tools
+        if: steps.decide.outputs.should_run == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Send briefing
+        if: steps.decide.outputs.should_run == 'true'
+        env:
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          WHATSAPP_PHONE: ${{ secrets.WHATSAPP_PHONE }}
+          GREEN_ID_INSTANCE: ${{ secrets.GREEN_ID_INSTANCE }}
+          GREEN_API_TOKEN: ${{ secrets.GREEN_API_TOKEN }}
+          GREEN_API_URL: ${{ secrets.GREEN_API_URL }}
+        run: python agent.py --run
+
+      - name: Write summary
+        if: always()
+        env:
+          DECISION: ${{ steps.decide.outputs.should_run }}
+          REASON: ${{ steps.decide.outputs.reason }}
+          IST_TIME: ${{ steps.decide.outputs.ist_time }}
+        run: |
+          {
+            echo "### Dispatch trigger"
+            echo
+            echo "- Decision: **${DECISION:-unknown}**"
+            echo "- Reason: ${REASON:-unavailable}"
+            echo "- Trigger time: ${IST_TIME:-unknown}"
+            echo "- Event: \`${{ github.event_name }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

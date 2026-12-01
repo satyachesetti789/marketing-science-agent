@@ -29,6 +29,16 @@ via Green-API.
    notAuthorized`, and the agent will tell you so explicitly.
 
 4. Run it: **Actions → Daily Marketing Science Agent → Run workflow**.
+   The `mode` picker controls what happens:
+
+   | mode | what it does | sends WhatsApp? |
+   | --- | --- | --- |
+   | `run` | the full morning briefing (same as the 08:00 schedule) | yes |
+   | `check` | validates every secret and calls Tavily, Gemini and Green-API once | **no** |
+   | `test-send` | sends one short "delivery works" message | yes (one only) |
+
+   Use `check` first when a briefing stops arriving: it names the exact failing
+   secret or API without spending a briefing.
 
 ## Reading a failed run
 
@@ -42,6 +52,41 @@ FAILED (summarise): Gemini API error 400: API key not valid...
 FAILED (send):      WhatsApp instance '7105...' is in state 'notAuthorized'...
 ```
 
+## Troubleshooting: the briefing stopped arriving
+
+Work through this in order; each step is one click in the Actions tab.
+
+1. **Is there a run at all?** Actions → *Daily Marketing Science Agent* →
+   run history. Scheduled runs are notoriously late under GitHub load; a
+   timestamp of `02:30 UTC` may actually fire hours later or, rarely, be
+   dropped. **No run for today** means nothing in this repo is broken — press
+   *Run workflow* with mode `run` to send it manually.
+2. **Did the run get cancelled at the 15/20-minute limit?** A bare
+   `cancelled` with `The job has exceeded the maximum execution time` used to
+   mean a stalled API request (the Gemini client defaulted to *no timeout*).
+   `agent.py` now caps every request and enforces its own deadline, so this
+   should surface as a plain error instead.
+3. **Did a step fail?** Read the failing step's log. Every failure is printed
+   as `CONFIG ERROR (...)` or `FAILED (stage): ...` with the fix in the
+   message, and is copied to the run's Summary page.
+4. **Secrets intact?** Repository secrets are not visible after saving; if one
+   was rotated or the Green-API instance was re-created, the instance ID and
+   token change. Run mode `check` to verify all five.
+5. **WhatsApp still linked?** Green-API drops the link if the phone is offline
+   too long, logged out, or WhatsApp Web sessions were cleared. The console
+   will show `notAuthorized`; re-scan the QR code. Mode `check` reports it.
+6. **Green-API balance/plan expired?** Sends then fail with an HTTP error body;
+   `check` shows it.
+7. **Nothing obvious?** Run mode `test-send`. If that arrives, delivery works
+   and the problem is upstream (search/summarise). If it does not, the problem
+   is Green-API or the recipient number.
+
+### Never silence the errors
+
+A failed run is far better than a silent one. Do not add `|| true` or
+`continue-on-error` to the agent step — that turns a real failure into a green
+checkmark and makes the next outage much harder to diagnose.
+
 ## Notes / gotchas
 
 - **GitHub cron is UTC.** `30 2 * * *` = 08:00 IST. Scheduled runs can be
@@ -53,6 +98,10 @@ FAILED (send):      WhatsApp instance '7105...' is in state 'notAuthorized'...
   so keep logs private and treat the token as a password.
 - A successful run posts the brief to the run summary too, so you can read it
   without opening WhatsApp.
+- **Timeouts are explicit.** `GEMINI_TIMEOUT_MS` (60s per request) and
+  `TAVILY_TIMEOUT_S` (25s) live in `agent.py`; the whole run is capped by
+  `AGENT_DEADLINE_SECONDS` (900) in the workflow. Keep that below
+  `timeout-minutes` so a slow API reports an error instead of being killed.
 
 ## Local run
 
@@ -60,5 +109,8 @@ FAILED (send):      WhatsApp instance '7105...' is in state 'notAuthorized'...
 pip install -r requirements.txt
 export TAVILY_API_KEY=... GEMINI_API_KEY=... WHATSAPP_PHONE=...
 export GREEN_ID_INSTANCE=... GREEN_API_TOKEN=...
-python agent.py
+
+python agent.py --check      # diagnose everything, sends nothing
+python agent.py --test-send  # one short test message
+python agent.py              # the full briefing
 ```

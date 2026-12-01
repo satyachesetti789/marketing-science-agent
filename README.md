@@ -24,11 +24,16 @@ via Green-API.
    it from the first 4 digits of the instance ID and falls back through the
    known clusters.
 
-3. **Link your WhatsApp number:** in the Green-API console click *Get QR code*
+3. **Optional, for punctual delivery:** `TRIGGER_TOKEN` — a shared password
+   used by the external scheduler (see [SCHEDULING.md](SCHEDULING.md)). Also
+   set the `TRIGGER_WINDOW_MINUTES` repository *variable* to change the
+   ±45 minute window. Skipping this leaves the dispatch endpoint unprotected.
+
+4. **Link your WhatsApp number:** in the Green-API console click *Get QR code*
    and scan it. Until you do, every send fails with `stateInstance:
    notAuthorized`, and the agent will tell you so explicitly.
 
-4. Run it: **Actions → Daily Marketing Science Agent → Run workflow**.
+5. Run it: **Actions → Daily Marketing Science Agent → Run workflow**.
    The `mode` picker controls what happens:
 
    | mode | what it does | sends WhatsApp? |
@@ -51,6 +56,21 @@ FAILED (search):    Tavily usage limit or credit balance exhausted...
 FAILED (summarise): Gemini API error 400: API key not valid...
 FAILED (send):      WhatsApp instance '7105...' is in state 'notAuthorized'...
 ```
+
+## Timing: why 08:00 IST needs an external trigger
+
+The cron is already 08:00 IST (`30 2 * * *`), but GitHub's scheduler has been
+running it **8-9 hours late** and sometimes not at all. The punctual path is
+therefore a small external scheduler calling the `Dispatch Trigger` workflow at
+02:30 UTC, with the cron kept as a deduplicated backup.
+
+**See [SCHEDULING.md](SCHEDULING.md) for the setup (one 10-minute, one-time
+job) and for how to test it without waiting until morning.**
+
+| Workflow | Role |
+| --- | --- |
+| `dispatch_trigger.yml` | punctual trigger from the external scheduler; enforces the trigger token, the 08:00 ±45m window and one send per day |
+| `morning_run.yml` | backup cron; sends only if nothing went out today (last 12h, or earlier the same IST day) |
 
 ## Troubleshooting: the briefing stopped arriving
 
@@ -89,8 +109,9 @@ checkmark and makes the next outage much harder to diagnose.
 
 ## Notes / gotchas
 
-- **GitHub cron is UTC.** `30 2 * * *` = 08:00 IST. Scheduled runs can be
-  delayed by a few minutes (occasionally longer) under load.
+- **GitHub cron is UTC.** `30 2 * * *` = 08:00 IST. In practice it has been
+  delayed by *hours* and occasionally dropped, which is why the punctual path
+  moved to an external trigger — see [SCHEDULING.md](SCHEDULING.md).
 - **Scheduled workflows only fire on the default branch**, and GitHub disables
   schedules automatically after ~60 days of repository inactivity — re-enable
   from the Actions tab if the briefings stop.

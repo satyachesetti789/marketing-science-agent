@@ -1,5 +1,10 @@
 name: Daily Marketing Science Agent
 
+# BACKUP path. This cron is 08:00 IST (02:30 UTC) on paper, but GitHub's
+# scheduler has been firing it 8-9 hours late and sometimes not at all, so the
+# punctual trigger lives in dispatch_trigger.yml. This job now sends only if no
+# briefing already went out today (last 12h, or earlier the same IST day), so a
+# late or duplicated schedule never delivers twice.
 on:
   schedule:
     # 08:00 IST == 02:30 UTC. GitHub cron is always UTC.
@@ -24,6 +29,8 @@ concurrency:
 
 permissions:
   contents: read
+  # The once-per-day guard reads this repo's recent run history.
+  actions: read
 
 jobs:
   send-briefing:
@@ -38,23 +45,33 @@ jobs:
       AGENT_DEADLINE_SECONDS: '900'
       # 'run' for scheduled runs; the chosen input for manual runs.
       AGENT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'run' }}
+      GITHUB_TOKEN: ${{ github.token }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Check if a briefing was already sent today
+        id: decide
+        # Backup semantics: the punctual trigger usually wins, and this guard
+        # stops the delayed cron from delivering a second briefing.
+        run: python scripts/verify_dispatch.py --dedupe-only
+
       - name: Set up Python
+        if: steps.decide.outputs.should_run == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: pip
 
       - name: Install tools
+        if: steps.decide.outputs.should_run == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Check required secrets are configured
+        if: steps.decide.outputs.should_run == 'true'
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -82,6 +99,7 @@ jobs:
           exit $missing
 
       - name: Run Marketing Science Agent (${{ env.AGENT_MODE }})
+        if: steps.decide.outputs.should_run == 'true'
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

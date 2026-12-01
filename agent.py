@@ -2,8 +2,14 @@
 
 Flow: Tavily search (web + LinkedIn) -> Gemini summary -> WhatsApp via Green-API.
 
-Every stage logs what it is doing and fails with a message that says exactly
-what to fix, so a failed GitHub Actions run is debuggable from the log alone.
+Every stage logs what it is doing, runs inside a wall-clock budget, and fails
+with a message that says exactly what to fix, so a failed GitHub Actions run is
+debuggable from the log alone.
+
+Modes:
+  python agent.py              full pipeline (default)
+  python agent.py --check      diagnose secrets + every API, send nothing
+  python agent.py --test-send  send one short test message via Green-API
 """
 
 import os
@@ -14,6 +20,7 @@ import traceback
 import requests
 from google import genai
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from tavily import (
     BadRequestError,
     InvalidAPIKeyError,
@@ -27,8 +34,20 @@ from tavily import (
 MODEL = "gemini-3.8-flash"
 MODEL_FALLBACKS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
 
-# Retries per model for transient errors (503 high demand, 429 rate limit).
-MAX_ATTEMPTS = 3
+# Attempts per model for transient errors (503 high demand, 429 rate limit).
+MAX_ATTEMPTS = 2
+
+# Hard ceiling on a single HTTP request. Without this the google-genai client
+# defaults to timeout=None, so one stalled request blocks the job until
+# GitHub's own job timeout kills it -- the run then dies with a bare
+# "cancelled" and no diagnostic. Tavily's own default is 60s; the workflow
+# budget assumes far less, so it is capped here too.
+GEMINI_TIMEOUT_MS = 60_000
+TAVILY_TIMEOUT_S = 25
+
+# Whole-run budget. Kept below the workflow's timeout-minutes so a slow API
+# produces a real error message instead of a silent cancellation.
+DEFAULT_DEADLINE_SECONDS = 780
 
 
 # --------------------------------------------------------------------------- #
@@ -69,6 +88,39 @@ def write_step_summary(text):
             handle.write(text.rstrip() + "\n")
     except OSError as exc:  # summary is a convenience, never fatal
         log(f"Warning: could not write step summary ({exc}).")
+
+
+class Deadline:
+    """Wall-clock budget shared by every stage.
+
+    GitHub kills the job at timeout-minutes; without a budget the agent has no
+    chance to explain itself first. Each stage reserves the time it could
+    plausibly need, so a stalled API surfaces as a clear error.
+    """
+
+    def __init__(self, seconds=None):
+        if seconds is None:
+            raw = os.environ.get("AGENT_DEADLINE_SECONDS", "")
+            try:
+                seconds = int(raw) if raw.strip() else DEFAULT_DEADLINE_SECONDS
+            except ValueError:
+                seconds = DEFAULT_DEADLINE_SECONDS
+        self.seconds = max(60, int(seconds))
+        self.end = time.monotonic() + self.seconds
+
+    def remaining(self):
+        return max(0.0, self.end - time.monotonic())
+
+    def require(self, need, stage):
+        """Raise if the stage cannot get at least `need` seconds."""
+        if self.remaining() < need:
+            raise AgentError(
+                f"Out of time during '{stage}': {self.remaining():.0f}s left of "
+                f"the {self.seconds}s budget but the step needs up to {need:.0f}s. "
+                "The upstream APIs were slow, so no message was sent. Re-run the "
+                "workflow; if it repeats, raise AGENT_DEADLINE_SECONDS in "
+                ".github/workflows/morning_run.yml."
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -113,11 +165,12 @@ def green_api_base_urls(id_instance):
     return unique
 
 
-def check_instance_state(base_url, id_instance, api_token):
+def check_instance_state(base_url, id_instance, api_token, strict=True):
     """Ask Green-API whether the instance is linked to WhatsApp.
 
     Gives an actionable error instead of a generic send failure when the
-    instance has never had its QR code scanned.
+    instance has never had its QR code scanned. Returns None when the host
+    could not be reached at all.
     """
     url = f"{base_url}/waInstance{id_instance}/getStateInstance/{api_token}"
     try:
@@ -136,7 +189,7 @@ def check_instance_state(base_url, id_instance, api_token):
         return None
 
     log(f"  instance state at {base_url}: {state}")
-    if state and state != "authorized":
+    if strict and state and state != "authorized":
         raise AgentError(
             f"WhatsApp instance '{id_instance}' is in state '{state}', not "
             "'authorized'. Open the Green-API console, click 'Get QR code' and "
@@ -179,10 +232,19 @@ def send_whatsapp(id_instance, api_token, phone, message):
 # --------------------------------------------------------------------------- #
 # Pipeline
 # --------------------------------------------------------------------------- #
-def gather_research(tavily):
+def tavily_search(tavily, deadline, **kwargs):
+    """Run one Tavily search with a timeout that fits the remaining budget."""
+    timeout = min(TAVILY_TIMEOUT_S, max(5.0, deadline.remaining() - 30))
+    return tavily.search(timeout=timeout, **kwargs)
+
+
+def gather_research(tavily, deadline):
     log("Searching the web for marketing science news...")
     try:
-        web_news = tavily.search(
+        deadline.require(120, "search")
+        web_news = tavily_search(
+            tavily,
+            deadline,
             query='"marketing science" OR "marketing mix modeling" OR "incrementality" '
             'OR "neuromarketing" OR "Ehrenberg-Bass" OR "brand effectiveness"',
             search_depth="advanced",
@@ -192,7 +254,10 @@ def gather_research(tavily):
         )
 
         log("Searching LinkedIn posts and articles...")
-        linkedin_posts = tavily.search(
+        deadline.require(90, "search")
+        linkedin_posts = tavily_search(
+            tavily,
+            deadline,
             query="site:linkedin.com/posts OR site:linkedin.com/pulse "
             '("marketing science" OR "marketing mix modeling" '
             'OR "marketing effectiveness" OR "attribution")',
@@ -203,7 +268,10 @@ def gather_research(tavily):
 
         if not linkedin_posts.get("results"):
             log("No LinkedIn results in the last day; widening to a week.")
-            linkedin_posts = tavily.search(
+            deadline.require(45, "search")
+            linkedin_posts = tavily_search(
+                tavily,
+                deadline,
                 query='site:linkedin.com/posts ("marketing science" '
                 'OR "marketing mix modeling" OR "marketing effectiveness")',
                 search_depth="advanced",
@@ -222,6 +290,8 @@ def gather_research(tavily):
         )
     except BadRequestError as exc:
         raise AgentError(f"Tavily rejected the search request: {exc}")
+    except AgentError:
+        raise
     except Exception as exc:  # noqa: BLE001 - any SDK/transport error
         raise AgentError(
             f"Tavily search failed ({type(exc).__name__}: {exc}). Check that "
@@ -269,7 +339,7 @@ Exact Format:
 
 \U0001f4bc *LinkedIn Pulse*
 \u2022 [1 concise sentence on what practitioners are discussing] [URL]
-\u2022 [1 concise sentence on a framework or study shared] [URL]
+\u2022 [1 concise sentence on what a framework or study shared] [URL]
 
 \U0001f4a1 *Actionable Takeaway*
 [1 sentence on how to apply this today]
@@ -279,12 +349,30 @@ Data:
 """
 
 
-def call_gemini(client, prompt):
+def make_gemini_client(api_key):
+    """Build a client with a hard per-request timeout.
+
+    google-genai defaults to timeout=None, i.e. a stalled response can block
+    forever -- which is what turns a slow API day into a cancelled workflow.
+    SDK-level retries are disabled so this module's own loop owns them (and
+    logs each one).
+    """
+    return genai.Client(
+        api_key=api_key,
+        http_options=genai_types.HttpOptions(
+            timeout=GEMINI_TIMEOUT_MS,
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
+        ),
+    )
+
+
+def call_gemini(client, prompt, deadline):
     """Call Gemini, retrying transient errors and falling back to other models."""
     problems = []
 
     for model_name in [MODEL, *MODEL_FALLBACKS]:
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            deadline.require(70, "summarise")
             try:
                 response = client.models.generate_content(
                     model=model_name, contents=prompt
@@ -306,21 +394,22 @@ def call_gemini(client, prompt):
                 break
             except Exception as exc:  # noqa: BLE001 - any SDK/transport error
                 problems.append(f"{model_name}: {type(exc).__name__}: {exc}")
-                log(f"  {model_name} error ({type(exc).__name__}); moving on.")
+                log(f"  {model_name} error ({type(exc).__name__}): {exc}")
                 break
 
     raise AgentError(
         "Gemini failed on every model. Last errors: "
         + " | ".join(problems[-3:])
         + ". Check GEMINI_API_KEY and your quota. A 503 means Google was busy: "
-        "just re-run the workflow."
+        "just re-run the workflow. A timeout means the response stalled; the "
+        f"request was capped at {GEMINI_TIMEOUT_MS // 1000}s."
     )
 
 
-def summarise(gemini_key, raw_data):
+def summarise(gemini_key, raw_data, deadline):
     log(f"Summarising with Gemini ({MODEL})...")
-    client = genai.Client(api_key=gemini_key)
-    response = call_gemini(client, build_prompt(raw_data))
+    client = make_gemini_client(gemini_key)
+    response = call_gemini(client, build_prompt(raw_data), deadline)
 
     summary = (response.text or "").strip().replace("**", "*")
     if not summary:
@@ -331,8 +420,188 @@ def summarise(gemini_key, raw_data):
     return summary
 
 
-def main():
+# --------------------------------------------------------------------------- #
+# Diagnostics (--check / --test-send)
+# --------------------------------------------------------------------------- #
+def _report(results, name, ok, detail):
+    results.append((name, ok, detail))
+    mark = "PASS" if ok else "FAIL"
+    log(f"[{mark}] {name}: {detail}")
+
+
+def run_check():
+    """Verify every secret and every API without sending a briefing."""
+    results = []
+    log("=== Marketing Science Agent diagnostics ===\n")
+
+    secrets = {}
+    for name in (
+        "TAVILY_API_KEY",
+        "GEMINI_API_KEY",
+        "WHATSAPP_PHONE",
+        "GREEN_ID_INSTANCE",
+        "GREEN_API_TOKEN",
+    ):
+        value = os.environ.get(name, "")
+        secrets[name] = value.strip()
+        _report(
+            results,
+            f"secret {name}",
+            bool(secrets[name]),
+            f"set ({len(secrets[name])} chars)" if secrets[name] else "missing",
+        )
+
+    log("")
+    try:
+        chat_id = normalise_phone(secrets["WHATSAPP_PHONE"])
+        _report(results, "WHATSAPP_PHONE format", True, f"-> {chat_id}")
+    except ConfigError as exc:
+        chat_id = None
+        _report(results, "WHATSAPP_PHONE format", False, str(exc))
+
+    # --- Tavily -----------------------------------------------------------
+    log("")
+    if secrets["TAVILY_API_KEY"]:
+        log("Checking Tavily (1 credit)...")
+        try:
+            hits = TavilyClient(api_key=secrets["TAVILY_API_KEY"]).search(
+                query="marketing science", max_results=1, timeout=TAVILY_TIMEOUT_S
+            )
+            _report(
+                results,
+                "Tavily search",
+                True,
+                f"OK, {len(hits.get('results', []))} result(s)",
+            )
+        except UsageLimitExceededError:
+            _report(results, "Tavily search", False, "usage limit / no credits left")
+        except (InvalidAPIKeyError, MissingAPIKeyError):
+            _report(results, "Tavily search", False, "API key rejected")
+        except Exception as exc:  # noqa: BLE001
+            _report(results, "Tavily search", False, f"{type(exc).__name__}: {exc}")
+    else:
+        _report(results, "Tavily search", False, "skipped, no API key")
+
+    # --- Gemini -----------------------------------------------------------
+    log("")
+    if secrets["GEMINI_API_KEY"]:
+        log("Checking Gemini models...")
+        client = make_gemini_client(secrets["GEMINI_API_KEY"])
+        any_model = False
+        for model_name in [MODEL, *MODEL_FALLBACKS]:
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents="Reply with the single word OK.",
+                    config=genai_types.GenerateContentConfig(max_output_tokens=32),
+                )
+                text = (resp.text or "").strip()
+                _report(results, f"Gemini {model_name}", True, f"OK ({text[:20]!r})")
+                any_model = True
+            except genai_errors.APIError as exc:
+                code = getattr(exc, "code", None)
+                _report(
+                    results,
+                    f"Gemini {model_name}",
+                    False,
+                    f"{code} {str(getattr(exc, 'message', exc))[:120]}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                _report(
+                    results,
+                    f"Gemini {model_name}",
+                    False,
+                    f"{type(exc).__name__}: {str(exc)[:120]}",
+                )
+        _report(results, "Gemini model availability", any_model, "at least one model responds" if any_model else "no model responded")
+    else:
+        _report(results, "Gemini models", False, "skipped, no API key")
+
+    # --- Green-API --------------------------------------------------------
+    log("")
+    id_instance = secrets["GREEN_ID_INSTANCE"]
+    api_token = secrets["GREEN_API_TOKEN"]
+    if id_instance and api_token:
+        reachable = False
+        for base_url in green_api_base_urls(id_instance):
+            log(f"Checking Green-API host {base_url} ...")
+            state = check_instance_state(base_url, id_instance, api_token, strict=False)
+            if state is None:
+                continue
+            reachable = True
+            _report(results, f"Green-API {base_url}", state == "authorized", f"stateInstance={state}")
+            if state == "authorized":
+                break
+        if not reachable:
+            _report(results, "Green-API instance state", False, "no host returned a state")
+        else:
+            _report(results, "Green-API reachable", True, "yes")
+    else:
+        _report(results, "Green-API", False, "skipped, missing instance id or token")
+
+    # --- Verdict ----------------------------------------------------------
+    failures = [name for name, ok, _ in results if not ok]
+    log("\n=== Summary ===")
+    for name, ok, detail in results:
+        log(f"  {'PASS' if ok else 'FAIL'}  {name}  --  {detail}")
+    if chat_id:
+        log(f"\nMessages would be delivered to: {chat_id}")
+    if failures:
+        log(f"\n{len(failures)} check(s) failed: {', '.join(failures)}")
+        return 1
+    log("\nAll checks passed. If no message arrived, the run itself did not fire "
+        "(see Actions -> the scheduled workflow's run history).")
+    return 0
+
+
+def run_test_send():
+    """Send one short message so delivery can be verified end to end."""
+    phone = get_secret("WHATSAPP_PHONE")
+    id_instance = get_secret("GREEN_ID_INSTANCE")
+    api_token = get_secret("GREEN_API_TOKEN")
+    message = (
+        "*Marketing Science Agent* test message.\n"
+        f"Sent {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}. "
+        "If you can read this, delivery works."
+    )
+    send_whatsapp(id_instance, api_token, phone, message)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    mode = argv[0] if argv else "--run"
+
+    try:
+        if mode in ("--check", "check", "--diagnose"):
+            return run_check()
+        if mode in ("--test-send", "test-send"):
+            return run_test_send()
+        if mode in ("-h", "--help"):
+            log(__doc__)
+            return 0
+        if mode not in ("--run", "run"):
+            log(f"Unknown option {mode!r}.")
+            log(__doc__)
+            return 2
+        return run_pipeline()
+    except ConfigError as exc:
+        log(f"CONFIG ERROR: {exc}")
+        write_step_summary(f"### Run failed: configuration\n\n{exc}")
+        return 1
+    except AgentError as exc:
+        log(f"FAILED: {exc}")
+        write_step_summary(f"### Run failed\n\n```\n{exc}\n```")
+        return 1
+
+
+def run_pipeline():
     stage = "configuration"
+    deadline = Deadline()
+    log(f"Run budget: {deadline.seconds}s.")
     try:
         tavily_key = get_secret("TAVILY_API_KEY")
         gemini_key = get_secret("GEMINI_API_KEY")
@@ -342,10 +611,10 @@ def main():
         log("All 5 required secrets loaded.")
 
         stage = "search"
-        raw_data = gather_research(TavilyClient(api_key=tavily_key))
+        raw_data = gather_research(TavilyClient(api_key=tavily_key), deadline)
 
         stage = "summarise"
-        summary = summarise(gemini_key, raw_data)
+        summary = summarise(gemini_key, raw_data, deadline)
         log(
             "\n----- Generated briefing -----\n"
             + summary
@@ -355,8 +624,9 @@ def main():
         write_step_summary("### Morning Marketing Science Brief\n\n" + summary)
 
         stage = "send"
+        deadline.require(45, "send")
         send_whatsapp(green_id, green_token, whatsapp_phone, summary)
-        log("Done.")
+        log(f"Done in {deadline.seconds - deadline.remaining():.0f}s.")
         return 0
 
     except ConfigError as exc:

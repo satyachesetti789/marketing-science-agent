@@ -7,6 +7,15 @@ on:
   # Manual runs from the Actions tab. Kept on the same "on:" block so the
   # YAML parser cannot mistake "schedule:" for a value.
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'run = full briefing, check = diagnose secrets/APIs (sends nothing), test-send = one short WhatsApp test'
+        type: choice
+        options:
+          - run
+          - check
+          - test-send
+        default: run
 
 # Never let two briefings overlap; queue one instead.
 concurrency:
@@ -19,8 +28,16 @@ permissions:
 jobs:
   send-briefing:
     runs-on: ubuntu-latest
-    # A hung API call should fail the run, not sit for hours.
-    timeout-minutes: 15
+    # Backstop only. The agent's own deadline (below) is shorter, so a stalled
+    # API fails with a real error message instead of a bare "cancelled".
+    timeout-minutes: 20
+
+    env:
+      # Wall-clock budget inside agent.py. Must stay below timeout-minutes so
+      # the agent gets the chance to report what went wrong.
+      AGENT_DEADLINE_SECONDS: '900'
+      # 'run' for scheduled runs; the chosen input for manual runs.
+      AGENT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'run' }}
 
     steps:
       - name: Checkout repository
@@ -64,7 +81,7 @@ jobs:
           done
           exit $missing
 
-      - name: Run Marketing Science Agent
+      - name: Run Marketing Science Agent (${{ env.AGENT_MODE }})
         env:
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -74,4 +91,4 @@ jobs:
           # Optional: exact apiUrl from the Green-API console
           # (e.g. https://7105.api.greenapi.com). Leave unset to auto-detect.
           GREEN_API_URL: ${{ secrets.GREEN_API_URL }}
-        run: python agent.py
+        run: python agent.py --"$AGENT_MODE"

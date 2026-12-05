@@ -56,6 +56,12 @@ DEFAULT_DEADLINE_SECONDS = 780
 def log(message=""):
     """Print immediately so output is never lost when a run fails."""
     print(message, flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true" and message.startswith(
+        ("FAILED", "CONFIG ERROR", "UNEXPECTED ERROR", "[FAIL]")
+    ):
+        # Surface the actual failing stage in the Checks API, not just exit 1.
+        escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error::{escaped}", flush=True)
 
 
 class ConfigError(RuntimeError):
@@ -213,8 +219,20 @@ def send_whatsapp(id_instance, api_token, phone, message):
                 timeout=30,
             )
             if res.status_code == 200:
-                log(f"SUCCESS: WhatsApp message sent to {chat_id}.")
-                return
+                try:
+                    payload = res.json()
+                except ValueError:
+                    raise AgentError("Green-API returned HTTP 200 but invalid JSON; message acceptance is unconfirmed.")
+                message_id = payload.get("idMessage") if isinstance(payload, dict) else None
+                if not message_id:
+                    raise AgentError("Green-API returned HTTP 200 without idMessage; message acceptance is unconfirmed. Check the instance outgoing queue in the console.")
+                log(f"ACCEPTED: Green-API queued message {message_id} for {chat_id}. This is not a delivery receipt.")
+                write_step_summary(
+                    f"### WhatsApp submission\n\nGreen-API accepted message `{message_id}`. "
+                    "If it does not arrive, check the instance's outgoing queue, "
+                    "delivery status, and linked-device connection in the Green-API console."
+                )
+                return message_id
             attempts.append(f"{base_url} -> HTTP {res.status_code}: {res.text[:300]}")
             log(f"  failed: HTTP {res.status_code} {res.text[:300]}")
         except requests.RequestException as exc:
@@ -549,8 +567,9 @@ def run_check():
     if failures:
         log(f"\n{len(failures)} check(s) failed: {', '.join(failures)}")
         return 1
-    log("\nAll checks passed. If no message arrived, the run itself did not fire "
-        "(see Actions -> the scheduled workflow's run history).")
+    log("\nConfiguration/API checks passed, but delivery has not been tested. "
+        "Run --test-send, then check the Green-API outgoing queue and delivery status "
+        "if the message does not arrive.")
     return 0
 
 
@@ -595,6 +614,11 @@ def main(argv=None):
     except AgentError as exc:
         log(f"FAILED: {exc}")
         write_step_summary(f"### Run failed\n\n```\n{exc}\n```")
+        return 1
+    except Exception as exc:  # Diagnostics must expose SDK/import-time call errors too.
+        log(f"UNEXPECTED ERROR ({mode}): {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        write_step_summary(f"### Diagnostics failed\n\n`{type(exc).__name__}: {exc}`")
         return 1
 
 

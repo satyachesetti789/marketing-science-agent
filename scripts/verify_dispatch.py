@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# The scheduled workflow always sends when it runs, so any success counts.
+# Both workflows can succeed without sending (diagnostics or dedupe skips).
 SCHEDULED_WORKFLOW = "morning_run.yml"
 # A dispatch run may decide to skip, so only a run that really sent counts.
 DISPATCH_WORKFLOW = "dispatch_trigger.yml"
@@ -99,14 +99,15 @@ def api_get(path, token):
 
 
 def step_sent_briefing(run_id, token, repo):
-    """True only if a dispatch run actually reached the send step."""
+    """True only when a full briefing send step completed successfully."""
     payload = api_get(f"/repos/{repo}/actions/runs/{run_id}/jobs", token)
     if not payload:
         return False
     for job in payload.get("jobs", []):
         for step in job.get("steps", []):
             if (
-                str(step.get("name", "")).startswith(SEND_STEP_PREFIX)
+                (str(step.get("name", "")).startswith(SEND_STEP_PREFIX)
+                 or step.get("name") == "Run Marketing Science Agent (run)")
                 and step.get("conclusion") == "success"
             ):
                 return True
@@ -144,7 +145,7 @@ def delivered_recently(repo, token, run_id):
                 continue
             if created < cutoff and to_ist(created).date() != today_ist:
                 continue
-            if workflow == DISPATCH_WORKFLOW and not step_sent_briefing(
+            if not step_sent_briefing(
                 run["id"], token, repo
             ):
                 continue

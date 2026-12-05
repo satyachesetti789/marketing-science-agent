@@ -1,5 +1,49 @@
 # Why the WhatsApp briefing stopped arriving
 
+## Latest investigation — 2026-12-05
+
+The scheduled runs on December 3, 4, and 5 all failed at **Run Marketing
+Science Agent (run)**. Checkout, installation, and the required-secret gate
+succeeded. The December 5 run is:
+https://github.com/satyachesetti789/marketing-science-agent/actions/runs/47512075523
+
+This confirms an agent-stage failure, but does **not** establish which upstream
+API or WhatsApp operation failed. Detailed Actions logs redirect to hosts blocked
+by the investigation sandbox. The Checks API exposes only exit code 1. Secret
+listing is also forbidden to this integration; secret values were not accessed.
+The older findings below are historical, not a diagnosis of these new failures.
+
+Changes in this branch:
+
+- Check that a successful run actually executed a full briefing send before
+  using it to suppress future briefings. Diagnostics, short test messages and
+  skipped runs are not delivery evidence.
+- Require Green-API's `idMessage`, and distinguish API acceptance/queueing from
+  actual delivery. A successful HTTP response alone is insufficient.
+- Surface agent failures as GitHub error annotations, including the failing
+  stage, so future investigations can read errors through the Checks API.
+- Allow `test-send` with only the three WhatsApp secrets, independently of
+  search and summarisation credentials.
+
+### Finish the live diagnosis
+
+In **Actions → Daily Marketing Science Agent → Run workflow**:
+
+1. Choose `check` to test credentials, Tavily, Gemini, and WhatsApp instance
+   authorization without sending a message. Inspect its failed checks and summary.
+2. Choose `test-send` to bypass Tavily/Gemini and send one short message.
+   If the instance is `notAuthorized`, relink it by scanning the QR code in
+   the Green-API console. If the API accepts a message but it never arrives,
+   inspect the outgoing queue/delivery status and recipient international number.
+3. If the short message arrives but a full `run` fails, inspect the search or
+   summarise error; WhatsApp transport is not the blocker for that test.
+
+These branch changes need deployment before scheduled runs use them. No live
+WhatsApp test was performed from the sandbox (no API secrets and no network
+access to the messaging provider).
+
+---
+
 Date: 2026-12-01 · repo `satyachesetti789/marketing-science-agent`
 
 ## What the run history shows

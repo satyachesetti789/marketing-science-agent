@@ -81,8 +81,6 @@ jobs:
         run: |
           missing=0
           for pair in \
-            "TAVILY_API_KEY:$TAVILY_API_KEY" \
-            "GEMINI_API_KEY:$GEMINI_API_KEY" \
             "WHATSAPP_PHONE:$WHATSAPP_PHONE" \
             "GREEN_ID_INSTANCE:$GREEN_ID_INSTANCE" \
             "GREEN_API_TOKEN:$GREEN_API_TOKEN"
@@ -96,6 +94,14 @@ jobs:
               echo "$name is set (${#value} chars)."
             fi
           done
+          if [ "$AGENT_MODE" != "test-send" ]; then
+            for name in TAVILY_API_KEY GEMINI_API_KEY; do
+              if [ -z "${!name}" ]; then
+                echo "::error::Secret $name is missing or empty."
+                missing=1
+              fi
+            done
+          fi
           exit $missing
 
       - name: Run Marketing Science Agent (${{ env.AGENT_MODE }})

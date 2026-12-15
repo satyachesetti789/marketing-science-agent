@@ -31,6 +31,11 @@ on:
         type: choice
         options: ['no', 'yes']
         default: 'no'
+      mode:
+        description: 'run = briefing, check = diagnose, test-send = one message'
+        type: choice
+        options: [run, check, test-send]
+        default: run
 
 # Serialise with the scheduled workflow so the two can never race and send two
 # briefings. Unlike the cron job this does NOT cancel or wait behind a stale
@@ -57,6 +62,7 @@ jobs:
       TRIGGER_WINDOW_MINUTES: '45'
       GITHUB_TOKEN: ${{ github.token }}
       TRIGGER_TOKEN: ${{ secrets.TRIGGER_TOKEN }}
+      AGENT_MODE: ${{ github.event.inputs.mode || 'run' }}
       # Only present on repository_dispatch calls (set by the workflow file).
       EVENT_TOKEN: ${{ github.event.client_payload.token }}
       FORCE: ${{ inputs.force || 'no' }}
@@ -93,7 +99,7 @@ jobs:
           GREEN_ID_INSTANCE: ${{ secrets.GREEN_ID_INSTANCE }}
           GREEN_API_TOKEN: ${{ secrets.GREEN_API_TOKEN }}
           GREEN_API_URL: ${{ secrets.GREEN_API_URL }}
-        run: python agent.py --run
+        run: python agent.py --"${AGENT_MODE}"
 
       - name: Write summary
         if: always()

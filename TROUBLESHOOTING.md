@@ -13,7 +13,7 @@ by the investigation sandbox. The Checks API exposes only exit code 1. Secret
 listing is also forbidden to this integration; secret values were not accessed.
 The older findings below are historical, not a diagnosis of these new failures.
 
-Changes in this branch:
+Changes in this branch (applied 2026-12-15, branch arena/6b1a32e0-marketing-science-agent):
 
 - Check that a successful run actually executed a full briefing send before
   using it to suppress future briefings. Diagnostics, short test messages and
@@ -38,9 +38,9 @@ In **Actions → Daily Marketing Science Agent → Run workflow**:
 3. If the short message arrives but a full `run` fails, inspect the search or
    summarise error; WhatsApp transport is not the blocker for that test.
 
-These branch changes need deployment before scheduled runs use them. No live
-WhatsApp test was performed from the sandbox (no API secrets and no network
-access to the messaging provider).
+These branch changes need deployment before scheduled runs use them. No live WhatsApp test was performed from the sandbox (no API secrets and no network access to the messaging provider).
+
+Deploy reminder: merge to main, verify test.yml passes, then run a manual run once to confirm the Dec 05-stage failures are resolved.
 
 ---
 

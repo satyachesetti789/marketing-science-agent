@@ -101,6 +101,15 @@ Work through this in order; each step is one click in the Actions tab.
    and the problem is upstream (search/summarise). If it does not, the problem
    is Green-API or the recipient number.
 
+### Running tests locally
+
+```bash
+pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+```
+
+CI runs these on every push via `.github/workflows/test.yml`.
+
 ### Never silence the errors
 
 A failed run is far better than a silent one. Do not add `|| true` or

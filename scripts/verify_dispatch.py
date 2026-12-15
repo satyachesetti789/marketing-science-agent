@@ -133,6 +133,7 @@ def delivered_recently(repo, token, run_id):
         )
         if not payload:
             log(f"  Could not list runs for {workflow}; assuming nothing sent.")
+            log("  WARNING: fail-open behavior — briefings may duplicate if API is down.")
             return False, ""
         for run in payload.get("workflow_runs", []):
             if str(run.get("id")) == str(run_id):

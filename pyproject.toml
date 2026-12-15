@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marketing-science-agent"
+version = "0.1.0"
+description = "Daily Marketing Science morning briefing agent"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "google-genai==3.9.0",
+    "tavily-python==0.8.5",
+    "requests==2.34.2",
+]
+
+[tool.setuptools]
+py-modules = ["agent"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM"]
+ignore = ["E501"]  # line length handled by formatter
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+show_error_codes = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"

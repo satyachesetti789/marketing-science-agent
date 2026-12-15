@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Fire the punctual briefing trigger by hand.
+# WARNING: GH_DISPATCH_TOKEN and TRIGGER_TOKEN are sensitive; avoid exposing
+# them in process listings. Run in an isolated environment if possible.
 #
 # Useful for testing the external-scheduler path without waiting for 08:00 IST.
 # It calls repository_dispatch, so the full token + window + once-per-day logic
@@ -29,12 +31,12 @@ echo "Dispatching morning-brief to ${REPO_OWNER}/${REPO_NAME}..."
 # The token goes in the JSON body and is compared inside the run with
 # hmac.compare_digest. It is never placed in the workflow file, which is
 # visible to anyone who can read the repository.
-body=$(python3 - "$TRIGGER_TOKEN" <<'PY'
+body_file=$(mktemp)
+python3 - "$TRIGGER_TOKEN" <<'PY' > "$body_file"
 import json, sys
 print(json.dumps({"event_type": "morning-brief",
                   "client_payload": {"token": sys.argv[1]}}))
 PY
-)
 
 status=$(curl -sS -o /tmp/dispatch_response.txt -w '%{http_code}' \
   -X POST \
@@ -42,7 +44,7 @@ status=$(curl -sS -o /tmp/dispatch_response.txt -w '%{http_code}' \
   -H "Authorization: Bearer ${GH_DISPATCH_TOKEN}" \
   -H "X-GitHub-Api-Version: 2022-11-28" \
   "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/dispatches" \
-  -d "$body")
+  -d "@$body_file")
 
 if [ "$status" = "204" ]; then
   echo "Dispatched (HTTP 204). Watch it at:"
